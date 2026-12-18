@@ -307,10 +307,45 @@
       applySavedVolume(video);
     }
 
+    function watchForEndStall(video) {
+      let timer;
+
+      function waitingNearEnd() {
+        const remaining = video.duration - video.currentTime;
+        return remaining > 0 && remaining <= 60 && video.currentTime > 0 &&
+          !video.paused && !video.seeking && !video.ended && video.readyState < 3;
+      }
+
+      function cancel() {
+        window.clearTimeout(timer);
+        timer = undefined;
+      }
+
+      // A network stall alone can happen while buffered video is still playing.
+      video.addEventListener('waiting', () => {
+        if (timer !== undefined || !waitingNearEnd()) return;
+        const position = video.currentTime;
+        timer = window.setTimeout(() => {
+          timer = undefined;
+          if (leavingPage || !video.isConnected || video.currentTime !== position ||
+              !waitingNearEnd()) return;
+
+          // Let AnimeX handle completion, including its Auto-play next preference.
+          video.pause();
+          video.dispatchEvent(new Event('ended'));
+        }, 3000);
+      });
+
+      for (const event of ['playing', 'pause', 'seeking', 'emptied', 'loadstart', 'ended']) {
+        video.addEventListener(event, cancel);
+      }
+    }
+
     function attachVideo(video) {
       if (attachedVideos.has(video)) return;
       attachedVideos.add(video);
 
+      watchForEndStall(video);
       video.addEventListener('volumechange', () => handleVolumeChange(video));
       for (const eventName of ['loadeddata', 'loadedmetadata', 'canplay', 'playing']) {
         video.addEventListener(eventName, () => {
