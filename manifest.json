@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "AnimeX Playback QoL",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Keeps AnimeX playback volume and fullscreen state when moving between episodes.",
   "permissions": ["storage"],
   "background": {
