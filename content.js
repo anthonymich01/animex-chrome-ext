@@ -1,13 +1,15 @@
 (() => {
   'use strict';
 
-  const PLAYER_HOST = 'plyr.animex.one';
+  const ANMX_PLAYER_HOST = 'plyr.animex.one';
   const HOST_ORIGINS = new Set([
     'https://animex.one',
     'https://www.animex.one'
   ]);
-  const PLAYER_ORIGIN = `https://${PLAYER_HOST}`;
+  const ANMX_PLAYER_ORIGIN = `https://${ANMX_PLAYER_HOST}`;
   const MESSAGE_SOURCE = 'animex-qol';
+  const TRANSITION_GRACE_MS = 2500;
+  const ENDED_FALLBACK_DELAY_MS = 150;
 
   // These keys are intentionally separate from AnimeX's own player settings.
   const VOLUME_KEY = 'animex-qol-volume-v1';
@@ -16,7 +18,15 @@
 
   const hostname = window.location.hostname.toLowerCase();
 
-  if (hostname === PLAYER_HOST) {
+  function isPlayerHost(host) {
+    return (
+      host === ANMX_PLAYER_HOST ||
+      host === 'flixcloud.cc' ||
+      host.endsWith('.flixcloud.cc')
+    );
+  }
+
+  if (isPlayerHost(hostname)) {
     initPlayer();
   } else if (
     (hostname === 'animex.one' || hostname === 'www.animex.one') &&
@@ -193,6 +203,7 @@
       return (
         document.querySelector('media-container') ||
         document.querySelector('.vjs-ejected') ||
+        document.querySelector('.art-video-player') ||
         document.querySelector('video')
       );
     }
@@ -245,7 +256,7 @@
       return (
         target instanceof Element &&
         target.closest(
-          'media-volume-slider, [aria-label="Volume"], [aria-label^="Volume"], .volume-expand'
+          'media-volume-slider, [aria-label="Volume"], [aria-label^="Volume"], .volume-expand, .art-control-volume, .art-volume-panel, .art-volume-slider'
         ) !== null
       );
     }
@@ -341,11 +352,47 @@
       }
     }
 
+    function watchForCompletion(video) {
+      if (hostname === ANMX_PLAYER_HOST) return;
+
+      let endedNotified = false;
+
+      function resetEnded() {
+        endedNotified = false;
+      }
+
+      video.addEventListener('ended', () => {
+        if (leavingPage || endedNotified || !video.isConnected) return;
+        endedNotified = true;
+
+        // Notify the host extension first so it preserves fullscreen before
+        // AnimeX unmounts this iframe to load the next episode.
+        postToHost({ type: 'ended' });
+
+        // FlixCloud (Zen) posts { playerStatus: "Ended" }, which AnimeX's
+        // embed bridge does not treat as an end event. Send the standard
+        // { event: "ended" } payload that AnimeX listens for to trigger
+        // Auto-play next.
+        if (window.parent !== window) {
+          try {
+            window.parent.postMessage({ event: 'ended' }, getParentOrigin());
+          } catch {
+            // A closing/navigating frame can reject postMessage.
+          }
+        }
+      });
+
+      for (const event of ['playing', 'seeking', 'emptied', 'loadstart']) {
+        video.addEventListener(event, resetEnded);
+      }
+    }
+
     function attachVideo(video) {
       if (attachedVideos.has(video)) return;
       attachedVideos.add(video);
 
       watchForEndStall(video);
+      watchForCompletion(video);
       video.addEventListener('volumechange', () => handleVolumeChange(video));
       for (const eventName of ['loadeddata', 'loadedmetadata', 'canplay', 'playing']) {
         video.addEventListener(eventName, () => {
@@ -437,6 +484,23 @@
       clearRestoreTimers();
       rememberFullscreen(false);
     }, true);
+    document.addEventListener('click', (event) => {
+      // When keeping fullscreen via the host CSS/window fallback after an
+      // episode change, clicking ArtPlayer's fullscreen button should exit
+      // fullscreen instead of entering native fullscreen on top of it.
+      if (!restoreNeeded || isFullscreen()) return;
+      if (
+        event.target instanceof Element &&
+        event.target.closest('.art-control-fullscreen') !== null
+      ) {
+        event.preventDefault();
+        event.stopPropagation();
+        restoreNeeded = false;
+        hadFullscreen = false;
+        clearRestoreTimers();
+        rememberFullscreen(false);
+      }
+    }, true);
     window.addEventListener('beforeunload', markPageLeaving);
     window.addEventListener('pagehide', markPageLeaving);
     window.addEventListener('message', handlePlayerMessage);
@@ -482,8 +546,12 @@
     const state = {
       active: false,
       wasWatchPage: isWatchPage(),
+      lastPathname: window.location.pathname,
       frame: null,
       frameSrc: '',
+      frameOrigin: null,
+      endedFrameSrc: '',
+      endedFallbackTimer: null,
       ignoreFalseUntil: 0,
       navigationTimer: null,
       nativeRequestInFlight: false,
@@ -500,15 +568,50 @@
       return window.location.pathname === '/watch' || window.location.pathname.startsWith('/watch/');
     }
 
+    function getFrameOrigin(frame) {
+      if (!frame || !frame.src) return null;
+      try {
+        const url = new URL(frame.src, window.location.href);
+        if (url.protocol !== 'https:' && url.protocol !== 'http:') return null;
+        return url.origin;
+      } catch {
+        return null;
+      }
+    }
+
     function findPlayerFrame() {
+      const region = document.querySelector('#watch-player-region');
+      if (region) {
+        for (const frame of region.querySelectorAll('iframe')) {
+          if (getFrameOrigin(frame)) return frame;
+        }
+      }
+
       for (const frame of document.querySelectorAll('iframe')) {
         try {
-          if (new URL(frame.src, window.location.href).hostname === PLAYER_HOST) return frame;
+          const url = new URL(frame.src, window.location.href);
+          if (isPlayerHost(url.hostname.toLowerCase())) return frame;
         } catch {
           // Ignore an iframe with an invalid or not-yet-populated src.
         }
       }
       return null;
+    }
+
+    function armTransitionGrace() {
+      if (!state.active) return;
+      state.ignoreFalseUntil = Math.max(state.ignoreFalseUntil, Date.now() + TRANSITION_GRACE_MS);
+      if (state.navigationTimer !== null) window.clearTimeout(state.navigationTimer);
+      state.navigationTimer = window.setTimeout(() => {
+        state.navigationTimer = null;
+      }, TRANSITION_GRACE_MS);
+    }
+
+    function clearEndedFallbackTimer() {
+      if (state.endedFallbackTimer !== null) {
+        window.clearTimeout(state.endedFallbackTimer);
+        state.endedFallbackTimer = null;
+      }
     }
 
     function applyHostFullscreenAttribute() {
@@ -659,7 +762,8 @@
     }
 
     function sendRestoreMessage(frame) {
-      if (!frame || !frame.contentWindow) return;
+      const targetOrigin = getFrameOrigin(frame);
+      if (!frame || !frame.contentWindow || !targetOrigin) return;
 
       try {
         frame.contentWindow.postMessage(
@@ -670,7 +774,7 @@
             fullscreen: state.active,
             volume: readSavedVolume()
           },
-          PLAYER_ORIGIN
+          targetOrigin
         );
       } catch {
         // The frame can be between documents during an episode change.
@@ -690,21 +794,21 @@
     function syncFrame() {
       const frame = findPlayerFrame();
       const src = frame ? frame.src : '';
+      const origin = getFrameOrigin(frame);
       const changed = frame !== state.frame || src !== state.frameSrc;
 
       if (changed) {
-        if (state.frame && state.active) {
-          // Ignore the old player's fullscreenchange=false while the iframe is
-          // moving to the next episode. The new document will confirm state.
-          state.ignoreFalseUntil = Date.now() + 1800;
-          if (state.navigationTimer !== null) window.clearTimeout(state.navigationTimer);
-          state.navigationTimer = window.setTimeout(() => {
-            state.navigationTimer = null;
-          }, 1800);
+        if ((state.frame || frame) && state.active) {
+          // Ignore the old player's fullscreenchange=false and Chrome's window
+          // bounds change while the iframe is moving to the next episode.
+          armTransitionGrace();
         }
 
+        clearEndedFallbackTimer();
+        if (src !== state.frameSrc) state.endedFrameSrc = '';
         state.frame = frame;
         state.frameSrc = src;
+        state.frameOrigin = origin;
         watchFrame(frame);
         sendRestoreMessage(frame);
         if (state.active) void requestHostNativeFullscreen();
@@ -733,39 +837,102 @@
       }
     }
 
+    function parsePlayerPayload(data) {
+      if (typeof data === 'string') {
+        try {
+          data = JSON.parse(data);
+        } catch {
+          return null;
+        }
+      }
+      return data && typeof data === 'object' && !Array.isArray(data) ? data : null;
+    }
+
     function handleMessage(event) {
       const frame = findPlayerFrame();
       const frameSrc = frame ? frame.src : '';
+      const frameOrigin = getFrameOrigin(frame);
       if (frame !== state.frame || frameSrc !== state.frameSrc) syncFrame();
 
-      if (
-        event.origin !== PLAYER_ORIGIN ||
-        !frame ||
-        event.source !== frame.contentWindow ||
-        !event.data ||
-        event.data.source !== MESSAGE_SOURCE
-      ) {
+      if (!frame || !frameOrigin || event.origin !== frameOrigin || event.source !== frame.contentWindow) {
         return;
       }
 
-      if (event.data.type === 'fullscreen') {
-        if (event.data.active === true) {
-          state.ignoreFalseUntil = 0;
-          setHostFullscreen(true);
-        } else if (event.data.active === false) {
-          if (Date.now() < state.ignoreFalseUntil) return;
-          setHostFullscreen(false);
-        }
-      } else if (event.data.type === 'volume') {
-        const volume = clampVolume(event.data.volume);
-        if (volume === null) return;
+      const data = parsePlayerPayload(event.data);
+      if (!data) return;
 
-        // Keep top-level copies as a fallback for browsers that partition or
-        // block storage in the cross-origin player iframe. AnimeX may clear
-        // unknown localStorage keys, so sessionStorage is also maintained.
-        setItem(window.localStorage, VOLUME_KEY, String(volume));
-        setItem(window.sessionStorage, VOLUME_KEY, String(volume));
-        updateSiteVolumeSetting(volume);
+      if (data.source === MESSAGE_SOURCE) {
+        if (data.type === 'fullscreen') {
+          if (data.active === true) {
+            state.ignoreFalseUntil = 0;
+            setHostFullscreen(true);
+          } else if (data.active === false) {
+            if (Date.now() < state.ignoreFalseUntil) return;
+            setHostFullscreen(false);
+          }
+        } else if (data.type === 'volume') {
+          const volume = clampVolume(data.volume);
+          if (volume === null) return;
+
+          // Keep top-level copies as a fallback for browsers that partition or
+          // block storage in the cross-origin player iframe. AnimeX may clear
+          // unknown localStorage keys, so sessionStorage is also maintained.
+          setItem(window.localStorage, VOLUME_KEY, String(volume));
+          setItem(window.sessionStorage, VOLUME_KEY, String(volume));
+          updateSiteVolumeSetting(volume);
+        } else if (data.type === 'ended') {
+          state.endedFrameSrc = frameSrc;
+          clearEndedFallbackTimer();
+          armTransitionGrace();
+        }
+        return;
+      }
+
+      if (frameOrigin === ANMX_PLAYER_ORIGIN) return;
+
+      const eventName =
+        typeof data.event === 'string'
+          ? data.event.toLowerCase()
+          : typeof data.type === 'string'
+            ? data.type.toLowerCase()
+            : '';
+
+      if (eventName === 'ended' || eventName === 'complete') {
+        state.endedFrameSrc = frameSrc;
+        clearEndedFallbackTimer();
+        armTransitionGrace();
+        return;
+      }
+
+      const playerStatus =
+        typeof data.playerStatus === 'string' ? data.playerStatus.toLowerCase() : '';
+
+      if (playerStatus === 'ended') {
+        armTransitionGrace();
+        if (state.endedFrameSrc === frameSrc || state.endedFallbackTimer !== null) return;
+
+        // Fallback for Zen embed hosts where our iframe content script is not
+        // injected: relay { playerStatus: "Ended" } as { event: "ended" } if
+        // no standard ended event arrives shortly.
+        const targetFrame = frame;
+        const targetSrc = frameSrc;
+        const targetOrigin = frameOrigin;
+        state.endedFallbackTimer = window.setTimeout(() => {
+          state.endedFallbackTimer = null;
+          if (state.endedFrameSrc === targetSrc || state.frameSrc !== targetSrc) return;
+          state.endedFrameSrc = targetSrc;
+          try {
+            window.dispatchEvent(
+              new MessageEvent('message', {
+                data: { event: 'ended' },
+                origin: targetOrigin,
+                source: targetFrame.contentWindow
+              })
+            );
+          } catch {
+            // Ignore if the frame has already been torn down.
+          }
+        }, ENDED_FALLBACK_DELAY_MS);
       }
     }
 
@@ -780,19 +947,33 @@
       }
 
       state.windowFullscreenRequested = null;
-      if (state.active) setHostFullscreen(false);
+      if (!state.active) return;
+
+      // When an iframe in native DOM fullscreen is unmounted or navigated to
+      // the next episode, Chrome temporarily drops window.state out of
+      // fullscreen. Re-enter window fullscreen instead of exiting.
+      if (Date.now() < state.ignoreFalseUntil) {
+        sendWindowFullscreenCommand(true);
+        return;
+      }
+
+      setHostFullscreen(false);
     }
 
     function syncRoute() {
       const watch = isWatchPage();
+      const pathname = window.location.pathname;
       if (!watch) {
         if (state.active || readBoolean(window.sessionStorage, HOST_FULLSCREEN_KEY) === true) {
           setHostFullscreen(false);
         }
       } else if (!state.wasWatchPage) {
         setHostFullscreen(readBoolean(window.sessionStorage, HOST_FULLSCREEN_KEY) === true, false);
+      } else if (pathname !== state.lastPathname && state.active) {
+        armTransitionGrace();
       }
       state.wasWatchPage = watch;
+      state.lastPathname = pathname;
       syncFrame();
     }
 
@@ -818,6 +999,15 @@
 
     // AnimeX is an SPA, so the next episode can change the URL and iframe src
     // without re-running this content script.
+    if (typeof MutationObserver === 'function' && (document.documentElement || document)) {
+      const hostObserver = new MutationObserver(syncFrame);
+      hostObserver.observe(document.documentElement || document, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['src']
+      });
+    }
     window.setInterval(syncRoute, 250);
     syncFrame();
     if (state.active) {
